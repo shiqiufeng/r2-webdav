@@ -50,6 +50,7 @@ import { isFaststartCandidate, planFaststart, streamVirtualRange } from "./mp4";
 import { authenticateAsync } from "./auth";
 import { handleAccountApi } from "./account-api";
 import { handleDonateAsset } from "./qr";
+import { handleMpuApi } from "./mpu";
 
 export { LockDO } from "./lock";
 export { ShareDO } from "./share";
@@ -131,6 +132,10 @@ async function route(request: Request, env: Env): Promise<Response> {
   /* 预览直链签发：用 Basic 凭据换一个短期签名地址 */
   const previewApi = await handlePreviewApi(request, env, url);
   if (previewApi) return previewApi;
+
+  /* 大文件分片上传：单请求体超过边缘 100 MB 上限时，前端改用这套接口 */
+  const mpuApi = await handleMpuApi(request, env, url);
+  if (mpuApi) return mpuApi;
 
   const path = normalizePath(url.pathname);
 

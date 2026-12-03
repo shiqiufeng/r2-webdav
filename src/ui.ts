@@ -3622,6 +3622,8 @@ function startUpload(task){
   task.status = "run";
   task.lastEvt = Date.now();
   Qactive++;
+  /* 大文件先看边缘的单请求体上限（免费/Pro 100 MB），超了就改走分片 */
+  if(task.file.size > MPU_THRESHOLD){ startChunkedUpload(task); return; }
   var xhr = new XMLHttpRequest();
   xhr.open("PUT", location.origin + urlPath(task.path), true);
   xhr.setRequestHeader("Authorization", S.auth);
@@ -3664,6 +3666,186 @@ function startUpload(task){
   xhr.onerror = function(){ Qactive--; task.status = "error"; task.err = "网络错误"; task.speed = 0; renderUploads(); pump(); };
   xhr.onabort = function(){ Qactive--; task.status = "error"; task.err = "已取消"; task.speed = 0; renderUploads(); pump(); };
   xhr.send(task.file);
+}
+
+/* ================= 大文件分片上传 =================
+   Cloudflare 边缘对单个请求体有硬上限：免费 / Pro 计划 100 MB、Business
+   200 MB。超了不是返回 413 让前端收尾，而是在**传输途中**直接掐断连接，
+   浏览器拿不到任何响应头，XHR 的进度就永久停在断点 —— 界面上就是「传到
+   一半卡住不动」。135 MB 的 zip 必然踩中这个坑。
+
+   超过 64 MiB 的文件改走 R2 multipart：拆成 16 MiB 的片逐片 PUT，服务端
+   用 createMultipartUpload / uploadPart / complete 拼回去。最终对象与整包
+   PUT 完全一致，WebDAV 客户端拿到的还是普通文件。 */
+var MPU_THRESHOLD = 64 * 1024 * 1024;
+var MPU_PART_SIZE = 16 * 1024 * 1024;
+var MPU_PARALLEL = 2;
+
+function mpuFetch(method, path, body){
+  return fetch(location.origin + path, {
+    method: method,
+    headers: { "Authorization": S.auth, "X-DAV-UI": "1", "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined
+  });
+}
+
+function startChunkedUpload(task){
+  var file = task.file;
+  var partSize = MPU_PART_SIZE;
+  var total = 0;
+  var results = [];
+  var tries = [];
+  var nextIdx = 0;
+  var doneParts = 0;
+  var doneBytes = 0;
+  var active = 0;
+  var inflight = {};
+  var uploadId = "";
+  var settled = false;
+  var completing = false;
+
+  task.chunk = "准备中";
+  applyUploadStats();
+
+  function settle(status, err){
+    if(settled) return false;
+    settled = true;
+    Qactive--;
+    if(status === "done"){
+      task.status = "done"; task.prog = 1; task.loaded = file.size; task.err = "";
+    } else {
+      task.status = "error"; task.err = err || "上传失败";
+    }
+    task.speed = 0;
+    renderUploads(); pump();
+    return true;
+  }
+
+  function abortRemote(){
+    if(!uploadId) return;
+    try{ mpuFetch("POST", "/__api/mpu/abort", { path: task.path, uploadId: uploadId }); }catch(e){}
+  }
+
+  function progress(){
+    var bytes = doneBytes;
+    for(var k in inflight){ bytes += inflight[k]; }
+    if(bytes > file.size) bytes = file.size;
+    task.loaded = bytes;
+    task.prog = file.size ? bytes / file.size : 0;
+    var now = performance.now();
+    if(!task.lastT){ task.lastT = now; task.lastLoaded = bytes; }
+    var dt = (now - task.lastT) / 1000;
+    if(dt >= 0.2){
+      var inst = (bytes - task.lastLoaded) / dt;
+      if(inst >= 0) task.speed = task.speed ? task.speed * 0.6 + inst * 0.4 : inst;
+      task.lastT = now; task.lastLoaded = bytes;
+    }
+    task.lastEvt = Date.now();
+    /* 显示「正在传第几片」而不是「已完成几片」：两片并发时已完成数会长时间停在 0，
+       看起来像卡住。nextIdx 是已派发的片数，进度条和片号才对得上。 */
+    if(total) task.chunk = Math.min(nextIdx || doneParts, total) + "/" + total;
+    applyUploadStats();
+  }
+
+  function fail(msg){
+    if(settle("error", msg)) abortRemote();
+  }
+
+  function complete(){
+    if(completing || settled) return;
+    completing = true;
+    task.chunk = doneParts + "/" + total;
+    applyUploadStats();
+    var parts = [];
+    for(var i = 0; i < results.length; i++){ if(results[i]) parts.push(results[i]); }
+    mpuFetch("POST", "/__api/mpu/complete", {
+      path: task.path, uploadId: uploadId, parts: parts, size: file.size
+    }).then(function(r){
+      if(r.status === 201 || r.status === 204 || r.status === 200){ settle("done"); return; }
+      if(r.status === 507){ quotaDirty = true; loadQuota(true); settle("error", "空间不足"); return; }
+      if(r.status === 423){ settle("error", "已锁定"); return; }
+      if(r.status === 401){ settle("error", "登录失效"); return; }
+      settle("error", "HTTP " + r.status);
+    }).catch(function(){ settle("error", "网络错误"); });
+  }
+
+  function pumpParts(){
+    if(settled || completing) return;
+    while(active < MPU_PARALLEL && nextIdx < total){ sendPart(nextIdx++); }
+    if(total && doneParts === total){ complete(); }
+  }
+
+  function retry(idx, msg){
+    tries[idx]++;
+    if(tries[idx] <= 2){
+      setTimeout(function(){ sendPart(idx); }, 500 * tries[idx]);
+    } else {
+      fail("分片 " + (idx + 1) + " " + msg);
+    }
+  }
+
+  function sendPart(idx){
+    if(settled || completing) return;
+    active++;
+    var n = idx + 1;
+    var start = idx * partSize;
+    var end = Math.min(start + partSize, file.size);
+    var xhr = new XMLHttpRequest();
+    xhr.open("PUT", location.origin + "/__api/mpu/part?path=" + encodeURIComponent(task.path) +
+      "&uploadId=" + encodeURIComponent(uploadId) + "&part=" + n, true);
+    xhr.setRequestHeader("Authorization", S.auth);
+    xhr.setRequestHeader("X-DAV-UI", "1");
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.upload.onprogress = function(e){
+      if(e.lengthComputable) inflight[n] = e.loaded;
+      progress();
+    };
+    function endPart(){ delete inflight[n]; active--; }
+    xhr.onload = function(){
+      endPart();
+      if(settled || completing) return;
+      if(xhr.status === 200){
+        var rec = null;
+        try{ rec = JSON.parse(xhr.responseText); }catch(e){ rec = null; }
+        if(!rec || !rec.etag){ fail("分片 " + n + " 响应不完整"); return; }
+        results[idx] = { partNumber: rec.partNumber || n, etag: rec.etag };
+        doneParts++;
+        doneBytes += (end - start);
+        progress();
+        pumpParts();
+        return;
+      }
+      if(xhr.status === 507){ quotaDirty = true; loadQuota(true); fail("空间不足"); return; }
+      if(xhr.status === 423){ fail("已锁定"); return; }
+      if(xhr.status === 401){ fail("登录失效"); return; }
+      retry(idx, "HTTP " + xhr.status);
+    };
+    xhr.onerror = function(){ endPart(); if(!settled && !completing) retry(idx, "网络错误"); };
+    xhr.onabort = function(){ endPart(); if(!settled && !completing) retry(idx, "已中断"); };
+    xhr.send(file.slice(start, end));
+  }
+
+  mpuFetch("POST", "/__api/mpu/create", { path: task.path, size: file.size, contentType: file.type || "" })
+    .then(function(r){
+      if(r.status === 507){ quotaDirty = true; loadQuota(true); settle("error", "空间不足"); return null; }
+      if(r.status === 423){ settle("error", "已锁定"); return null; }
+      if(r.status === 401){ settle("error", "登录失效"); return null; }
+      if(r.status !== 200){ settle("error", "HTTP " + r.status); return null; }
+      return r.json();
+    })
+    .then(function(cfg){
+      if(!cfg || settled) return;
+      uploadId = cfg.uploadId || "";
+      if(!uploadId){ settle("error", "服务端未返回 uploadId"); return; }
+      if(cfg.partSize) partSize = cfg.partSize;
+      total = Math.max(1, Math.ceil(file.size / partSize));
+      tries = new Array(total);
+      for(var i = 0; i < total; i++) tries[i] = 0;
+      task.chunk = "0/" + total;
+      applyUploadStats();
+      pumpParts();
+    })
+    .catch(function(){ settle("error", "网络错误"); });
 }
 
 /* 只有任务数量变化才重建 DOM；进度走 applyUploadStats，避免每帧 innerHTML 造成闪烁 */
@@ -3715,6 +3897,7 @@ function applyUploadStats(){
       bar.className = ""; bar.style.width = pct + "%";
       st.textContent = pct + "%";
       var line = fmtSize(t.loaded || 0) + " / " + fmtSize(t.file.size);
+      if(t.chunk) line += " · 分片 " + t.chunk;
       if(t.speed > 0) line += " · " + fmtRate(t.speed);
       meta.textContent = line;
     }
