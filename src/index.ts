@@ -403,6 +403,9 @@ async function handlePropfind(request: Request, env: Env, path: string): Promise
     headers: {
       ...DAV_HEADERS,
       "Content-Type": 'application/xml; charset="utf-8"',
+      // 目录列表必须实时：任何中间缓存（企业代理 / 浏览器扩展）返回旧的 207
+      // 都会让删除、重命名、新建「看起来没生效，刷新一下才对」。
+      "Cache-Control": "no-store",
     },
   });
 }

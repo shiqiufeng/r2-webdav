@@ -824,6 +824,37 @@ svg{display:block;flex:none}
 }
 .pv-empty button:hover{background:rgba(255,255,255,.26)}
 
+/* 压缩包内容清单 */
+.pv-zip{
+  width:min(100%,900px);height:100%;display:flex;flex-direction:column;overflow:hidden;
+  border-radius:12px;background:var(--panel);box-shadow:0 24px 70px rgba(0,0,0,.45);
+}
+.pz-head{
+  display:flex;align-items:center;gap:12px;flex-wrap:wrap;
+  padding:12px 14px;border-bottom:1px solid var(--border);
+}
+.pz-sum{display:flex;align-items:center;gap:14px;flex-wrap:wrap;font-size:12.5px;color:var(--text2)}
+.pz-sum b{color:var(--text);font-weight:600;font-variant-numeric:tabular-nums}
+.pz-head input{
+  margin-left:auto;width:190px;height:30px;padding:0 10px;font-size:12.5px;
+  border:1px solid var(--border);border-radius:8px;background:var(--panel2);color:var(--text);
+}
+.pz-head input:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.pz-list{flex:1;overflow:auto;padding:4px 0}
+.pz-row{
+  display:flex;align-items:center;gap:12px;padding:5px 14px;font-size:12.5px;line-height:1.7;
+}
+.pz-row:nth-child(odd){background:var(--panel2)}
+.pz-row:hover{background:var(--hover)}
+.pz-name{
+  flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  color:var(--text);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+.pz-name .d{color:var(--text3)}
+.pz-lock{flex:none;font-size:11px;color:var(--quota-warn)}
+.pz-size{flex:none;color:var(--text2);font-variant-numeric:tabular-nums;font-size:12px}
+.pz-note{padding:10px 14px;font-size:12px;color:var(--text2);border-top:1px solid var(--border2)}
+
 .pv-nav{
   position:absolute;top:50%;margin-top:-26px;width:38px;height:52px;border-radius:12px;z-index:3;
   display:flex;align-items:center;justify-content:center;color:#fff;
@@ -2470,17 +2501,25 @@ function navigate(path, push){
   S.q = ""; $("q").value = ""; $("qClr").classList.add("hidden");
   load();
 }
+var loadSeq = 0;
 async function load(){
+  /* 只认最后一次请求的结果：删除后立刻 load()，若此时更早发出的一次 PROPFIND
+     晚到，它带的是操作前的快照，会把刚拿到的正确列表覆盖回去 —— 表现就是
+     「删了还在，刷新一下才对」。 */
+  var seq = ++loadSeq;
   S.loading = true; render();
   try {
     var r = await req("PROPFIND", S.path, {
-      headers: { Depth: "1" },
+      /* no-cache 是给链路上的代理看的：目录列表不能被缓存，否则改完看不见 */
+      headers: { Depth: "1", "Cache-Control": "no-cache" },
       body: PROPFIND_BODY
     });
+    if(seq !== loadSeq) return;
     if(r.status === 401){ logout("登录已失效，请重新登录"); return; }
     if(r.status === 404){ toast("目录不存在", "err"); S.path = parentOf(S.path); S.loading = false; load(); return; }
     if(r.status !== 207 && r.status !== 200) throw new Error("PROPFIND " + r.status);
     var txt = await r.text();
+    if(seq !== loadSeq) return;
     S.items = parsePropfind(txt, S.path);
     S.loading = false;
     render();
@@ -2488,10 +2527,42 @@ async function load(){
     statFresh = false;
     if(quotaDirty){ quotaDirty = false; loadQuota(true); }
   } catch(e){
+    if(seq !== loadSeq) return;
     S.loading = false;
     render();
     toast("加载失败：" + (e && e.message ? e.message : e), "err");
   }
+}
+
+/* ================= 本地即时反馈 =================
+   删除 / 重命名 / 新建 / 上传完成后先改内存里的列表并重绘，再去拉服务端核对。
+   这样即使 PROPFIND 慢、被中间代理缓存、或晚到的旧响应把 S.items 盖回去，
+   界面也已经是对的，不会出现「操作完还得手动刷新」。 */
+function optRemove(path, quiet){
+  var out = [];
+  for(var i = 0; i < S.items.length; i++){ if(S.items[i].path !== path) out.push(S.items[i]); }
+  S.items = out;
+  delete S.sel[path];
+  if(!quiet) render();
+}
+function optAdd(path, isDir, size){
+  for(var i = 0; i < S.items.length; i++){ if(S.items[i].path === path) return; }
+  if(parentOf(path) !== S.path) return;
+  var name = baseOf(path);
+  S.items.push({
+    name: name, path: path, isDir: !!isDir, size: isDir ? 0 : (size || 0),
+    mtime: Date.now(), ctype: "", etag: "", kind: kindOf(name, !!isDir)
+  });
+  render();
+}
+function optRename(from, to){
+  var it = findItem(from);
+  if(!it) return;
+  it.path = to;
+  it.name = baseOf(to);
+  it.kind = kindOf(it.name, it.isDir);
+  if(S.sel[from]){ delete S.sel[from]; S.sel[to] = true; }
+  render();
 }
 
 /* ================= 文件夹大小 / 条目数 =================
@@ -2597,9 +2668,11 @@ async function deleteItems(paths){
       var r = await req("DELETE", paths[i]);
       if(r.status === 423) locked++;
       else if(!r.ok && r.status !== 404) fail++;
+      else optRemove(paths[i], true);
       delete S.sel[paths[i]];
     } catch(e){ fail++; }
   }
+  render();
   if(locked) toast(locked + " 项被锁定，无法删除", "err");
   if(fail) toast(fail + " 项删除失败", "err");
   if(!fail && !locked) toast("已删除 " + paths.length + " 项", "ok");
@@ -2621,6 +2694,7 @@ async function renameItem(p){
     if(r.status === 423){ toast("项目被锁定，无法重命名", "err"); return; }
     if(!r.ok && r.status !== 201 && r.status !== 204) throw new Error("HTTP " + r.status);
     toast("已重命名为 " + name, "ok");
+    optRename(p, dest);
     load();
   } catch(e){ toast("重命名失败：" + e.message, "err"); }
 }
@@ -2634,6 +2708,7 @@ async function makeDir(){
     if(r.status === 405){ toast("同名项目已存在", "err"); return; }
     if(!r.ok && r.status !== 201) throw new Error("HTTP " + r.status);
     toast("已创建文件夹", "ok");
+    optAdd(joinPath(S.path, name), true);
     load();
   } catch(e){ toast("创建失败：" + e.message, "err"); }
 }
@@ -2649,6 +2724,7 @@ async function newFile(){
       body: ""
     });
     if(!r.ok && r.status !== 201 && r.status !== 204) throw new Error("HTTP " + r.status);
+    optAdd(p, false, 0);
     load();
     openEditor(p, name, "");
   } catch(e){ toast("创建失败：" + e.message, "err"); }
@@ -2733,7 +2809,7 @@ var PV_EXT = {
 var PV_LABEL = {
   img: "图片", vid: "视频", aud: "音频", pdf: "PDF 文档", md: "Markdown",
   json: "JSON", csv: "表格", html: "网页", docx: "Word 文档", xlsx: "Excel 表格",
-  pptx: "演示文稿", text: "文本", code: "代码"
+  pptx: "演示文稿", zip: "压缩包", text: "文本", code: "代码"
 };
 var PV_EDITABLE = { md: 1, json: 1, csv: 1, text: 1, code: 1, html: 1 };
 
@@ -2755,6 +2831,7 @@ function pvModeOf(it){
   if(PV_EXT.docx[e]) return "docx";
   if(PV_EXT.xlsx[e]) return "xlsx";
   if(PV_EXT.pptx[e]) return "pptx";
+  if(e === "zip") return "zip";
   if(PV_EXT.text[e]) return "text";
   if(PV_EXT.code[e]) return "code";
   if(!e && /^(makefile|dockerfile|license|readme|changelog)$/i.test(it.name)) return "code";
@@ -2949,6 +3026,11 @@ async function pvRender(){
       } else {
         box.innerHTML = '<div class="pv-doc">' + await pvPptxHtml(zip) + '</div>';
       }
+      return;
+    }
+
+    if(mode === "zip"){
+      await pvZipPreview(it, box, seq);
       return;
     }
   } catch(e){
@@ -3164,6 +3246,164 @@ async function pvZipText(zip, name){
   var e = pvZipFind(zip, name);
   if(!e) return "";
   return new TextDecoder().decode(await pvZipBytes(zip, e));
+}
+
+/* ---------- .zip：只读中央目录，整包不下到浏览器 ----------
+   RAR / 7z 的目录结构不在文件头也不在尾部固定偏移里，浏览器端拿不到，
+   所以只有标准 ZIP 走这条路；其余仍给下载入口。 */
+var PV_ZIP_ROWS = 1200;
+var PV_ZIP_CD_MAX = 8 * 1024 * 1024;
+var PV_ZIP_TAIL = 65536;
+
+function pvZipDosTime(ddate, dtime){
+  if(!ddate) return 0;
+  var y = 1980 + ((ddate >> 9) & 0x7f);
+  var mo = (ddate >> 5) & 0x0f;
+  var d = ddate & 0x1f;
+  var h = (dtime >> 11) & 0x1f;
+  var mi = (dtime >> 5) & 0x3f;
+  var s = (dtime & 0x1f) * 2;
+  return new Date(y, Math.max(0, mo - 1), d || 1, h, mi, s).getTime();
+}
+
+function pvZipName(bytes, utf8){
+  if(utf8){
+    try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch(e){}
+  }
+  try { return new TextDecoder("utf-8").decode(bytes); } catch(e){}
+  return "";
+}
+
+/** 只取指定区间；服务端不支持 Range 时就放弃（避免把上百 MB 拉进内存） */
+async function pvZipRange(url, start, end){
+  var r = await fetch(url, { headers: { Range: "bytes=" + start + "-" + end } });
+  if(r.status !== 206) throw new Error("服务端未按区间返回");
+  return new Uint8Array(await r.arrayBuffer());
+}
+
+async function pvZipDir(url, size){
+  var tailLen = Math.min(size, PV_ZIP_TAIL);
+  var tail = await pvZipRange(url, size - tailLen, size - 1);
+  var dv = new DataView(tail.buffer, tail.byteOffset, tail.byteLength);
+  var eocd = -1;
+  for(var i = tail.length - 22; i >= 0; i--){
+    if(dv.getUint32(i, true) === 0x06054b50){ eocd = i; break; }
+  }
+  if(eocd < 0) throw new Error("不是有效的 ZIP");
+  var count = dv.getUint16(eocd + 10, true);
+  var cdSize = dv.getUint32(eocd + 12, true);
+  var cdOff = dv.getUint32(eocd + 16, true);
+
+  if(count === 0xffff || cdSize === 0xffffffff || cdOff === 0xffffffff){
+    var loc = eocd - 20;
+    if(loc >= 0 && dv.getUint32(loc, true) === 0x07064b50){
+      var z64 = Number(dv.getBigUint64(loc + 8, true));
+      var zh = await pvZipRange(url, z64, z64 + 55);
+      var zdv = new DataView(zh.buffer, zh.byteOffset, zh.byteLength);
+      if(zdv.getUint32(0, true) === 0x06064b50){
+        count = Number(zdv.getBigUint64(32, true));
+        cdSize = Number(zdv.getBigUint64(40, true));
+        cdOff = Number(zdv.getBigUint64(48, true));
+      }
+    }
+  }
+
+  var readSize = Math.min(cdSize, PV_ZIP_CD_MAX);
+  var cd = await pvZipRange(url, cdOff, cdOff + readSize - 1);
+  var cdv = new DataView(cd.buffer, cd.byteOffset, cd.byteLength);
+  var list = [], off = 0, dirs = 0, enc = 0, raw = 0, packed = 0;
+  while(off + 46 <= cd.length && cdv.getUint32(off, true) === 0x02014b50){
+    var flags = cdv.getUint16(off + 8, true);
+    var dtime = cdv.getUint16(off + 12, true);
+    var ddate = cdv.getUint16(off + 14, true);
+    var csize = cdv.getUint32(off + 20, true);
+    var usize = cdv.getUint32(off + 24, true);
+    var nlen = cdv.getUint16(off + 28, true);
+    var elen = cdv.getUint16(off + 30, true);
+    var clen = cdv.getUint16(off + 32, true);
+    var name = pvZipName(cd.subarray(off + 46, off + 46 + nlen), !!(flags & 0x800));
+    off += 46 + nlen + elen + clen;
+    if(!name) continue;
+    if(name.charAt(name.length - 1) === "/"){ dirs++; continue; }
+    var coded = !!(flags & 1);
+    if(coded) enc++;
+    if(csize === 0xffffffff) csize = -1;
+    if(usize === 0xffffffff) usize = -1;
+    if(usize > 0) raw += usize;
+    if(csize > 0) packed += csize;
+    list.push({ n: name, s: usize, e: coded, t: pvZipDosTime(ddate, dtime) });
+  }
+  return {
+    list: list, dirs: dirs, enc: enc, raw: raw, packed: packed,
+    truncated: readSize < cdSize
+  };
+}
+
+async function pvZipPreview(it, box, seq){
+  var url = await pvUrl(it.path);
+  if(seq !== PV.seq) return;
+  box.innerHTML = '<div class="pv-loading"><span class="spinner"></span>正在读取压缩包目录…</div>';
+  var z = null;
+  try { z = await pvZipDir(url, it.size); } catch(e){ z = null; }
+  if(seq !== PV.seq) return;
+  if(!z || !z.list.length){
+    pvFallback(it, "读不出压缩包目录",
+      "只支持标准 ZIP；RAR / 7z / 分卷或加密头的压缩包浏览器端解析不了，下载后用本地工具打开。");
+    return;
+  }
+
+  var ratio = z.raw > 0 && z.packed > 0 ? Math.round((1 - z.packed / z.raw) * 100) : 0;
+  box.innerHTML = '<div class="pv-zip">' +
+    '<div class="pz-head"><div class="pz-sum">' +
+      '<span><b>' + z.list.length + '</b> 个文件' + (z.dirs ? ' · <b>' + z.dirs + '</b> 个文件夹' : '') + '</span>' +
+      '<span>解开后 <b>' + fmtSize(z.raw) + '</b></span>' +
+      '<span>压缩后 <b>' + fmtSize(z.packed) + '</b>' + (ratio > 0 ? '（省 ' + ratio + '%）' : '') + '</span>' +
+      (z.enc ? '<span><b>' + z.enc + '</b> 个加密</span>' : '') +
+    '</div><input id="pzQ" placeholder="筛选文件名" autocomplete="off" spellcheck="false"></div>' +
+    '<div class="pz-list" id="pzList"></div>' +
+    '<div class="pz-note" id="pzNote"></div></div>';
+
+  var listEl = box.querySelector("#pzList");
+  var noteEl = box.querySelector("#pzNote");
+  var rows = z.list;
+
+  function paint(q){
+    q = String(q || "").trim().toLowerCase();
+    var hit = [];
+    for(var i = 0; i < rows.length; i++){
+      if(!q || rows[i].n.toLowerCase().indexOf(q) >= 0) hit.push(rows[i]);
+    }
+    var cap = Math.min(hit.length, PV_ZIP_ROWS);
+    var html = "";
+    for(var j = 0; j < cap; j++){
+      var f = hit[j];
+      var cut = f.n.lastIndexOf("/");
+      var dir = cut >= 0 ? f.n.slice(0, cut + 1) : "";
+      var base = cut >= 0 ? f.n.slice(cut + 1) : f.n;
+      html += '<div class="pz-row"><span class="pz-name">' +
+        (dir ? '<span class="d">' + esc(dir) + '</span>' : '') + esc(base) + '</span>' +
+        (f.e ? '<span class="pz-lock">加密</span>' : '') +
+        '<span class="pz-size">' + (f.s >= 0 ? fmtSize(f.s) : '大于 4 GB') + '</span></div>';
+    }
+    if(!hit.length) html = '<div class="pz-note">没有匹配的文件</div>';
+    listEl.innerHTML = html;
+    var notes = [];
+    if(hit.length > cap) notes.push("匹配 " + hit.length + " 项，只列前 " + cap + " 项，用上方筛选缩小范围。");
+    if(z.truncated) notes.push("目录索引超过 8 MB，仅解析了前 " + rows.length + " 项。");
+    if(!notes.length) notes.push("这里只读展示目录，文件内容需要下载后解压。");
+    noteEl.textContent = notes.join(" ");
+  }
+
+  paint("");
+  var qEl = box.querySelector("#pzQ");
+  if(qEl){
+    var timer = 0;
+    qEl.addEventListener("input", function(){
+      if(timer) clearTimeout(timer);
+      var v = qEl.value;
+      timer = setTimeout(function(){ if(seq === PV.seq) paint(v); }, 120);
+    });
+  }
 }
 
 function pvDocxHtml(xml){
@@ -3658,6 +3898,7 @@ function startUpload(task){
     }
     else if(xhr.status === 201 || xhr.status === 204 || xhr.status === 200){
       task.status = "done"; task.prog = 1; task.loaded = task.file.size;
+      optAdd(task.path, false, task.file.size);
     }
     else { task.status = "error"; task.err = "HTTP " + xhr.status; }
     task.speed = 0;
@@ -3713,6 +3954,7 @@ function startChunkedUpload(task){
     Qactive--;
     if(status === "done"){
       task.status = "done"; task.prog = 1; task.loaded = file.size; task.err = "";
+      optAdd(task.path, false, file.size);
     } else {
       task.status = "error"; task.err = err || "上传失败";
     }
